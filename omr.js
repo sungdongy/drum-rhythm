@@ -90,27 +90,10 @@
     return o;
   }
 
-  function findStaves(b, W, H) {
-    // a staff line = a row that is dark over a long stretch
-    const rowRun = new Float32Array(H);
-    for (let y = 1; y < H - 1; y++) {
-      let n = 0;
-      for (let x = 0; x < W; x++) if (b[y * W + x] || b[(y - 1) * W + x] || b[(y + 1) * W + x]) n++;
-      rowRun[y] = n;
-    }
-    const rows = [];
-    for (let y = 0; y < H; y++) if (rowRun[y] > W * 0.25) rows.push(y);
-    // merge adjacent rows into lines
-    const lines = [];
-    for (const y of rows) {
-      const L = lines[lines.length - 1];
-      if (L && y - L.y1 <= 1) L.y1 = y; else lines.push({ y0: y, y1: y });
-    }
-    const ys = lines.map(L => (L.y0 + L.y1) / 2);
-    const str = lines.map(L => { let m = 0; for (let y = L.y0; y <= L.y1; y++) m = Math.max(m, rowRun[y]); return m; });
-    // every run of 5 evenly spaced lines is a candidate staff; keep the strongest ones that do not overlap
+  // 5 evenly spaced lines among candidate rows -> staff candidates, strongest first, not overlapping
+  function pickStaves(ys, str, minScore) {
     const cands = [];
-    for (let i = 0; i + 4 < ys.length; i++) for (let e = i + 4; e < ys.length && ys[e] - ys[i] <= 120; e++) {
+    for (let i = 0; i + 4 < ys.length; i++) for (let e = i + 4; e < ys.length && ys[e] - ys[i] <= 140; e++) {
       const sp = (ys[e] - ys[i]) / 4; if (sp < 4) continue;
       const pick = [i];
       for (let k = 1; k < 4; k++) {
@@ -124,22 +107,107 @@
       cands.push({ lines: pick.map(m => ys[m]), s: sp, score: Math.min(...pick.map(m => str[m])) });
     }
     cands.sort((p, q) => q.score - p.score);
-    root.OMR && (root.OMR._dbg = { ys, str, n: cands.length });
-    const staves = [];
+    const out = [];
     for (const c of cands) {
-      if (c.score < W * 0.25) break;
-      if (staves.some(t => c.lines[4] > t.lines[0] - t.s && c.lines[0] < t.lines[4] + t.s)) continue;
-      staves.push(c);
+      if (c.score < minScore) break;
+      if (out.some(t => c.lines[4] > t.lines[0] - t.s && c.lines[0] < t.lines[4] + t.s)) continue;
+      out.push(c);
     }
+    return out.sort((p, q) => p.lines[0] - q.lines[0]);
+  }
+
+  // Photos of real pages are bent: staff lines are curves, not straight rows. Cut the page into narrow
+  // vertical strips, find staves in each strip (almost straight there), then chain them across strips.
+  // Each staff gets st.Y[i][x]: the height of line i at every column x.
+  function findStaves(m, W, H) {
+    const NS = 12, sw = W / NS, strips = [];
+    for (let k = 0; k < NS; k++) {
+      const xa = Math.round(k * sw), xb = Math.round((k + 1) * sw), w = xb - xa;
+      const run = new Float32Array(H);
+      for (let y = 1; y < H - 1; y++) {
+        let n = 0; const r0 = (y - 1) * W, r1 = y * W, r2 = (y + 1) * W;
+        for (let x = xa; x < xb; x++) if (m[r1 + x] || m[r0 + x] || m[r2 + x]) n++;
+        run[y] = n;
+      }
+      const lines = [];
+      for (let y = 0; y < H; y++) if (run[y] > w * 0.35) {
+        const L = lines[lines.length - 1];
+        if (L && y - L.y1 <= 1) L.y1 = y; else lines.push({ y0: y, y1: y });
+      }
+      const ys = lines.map(L => (L.y0 + L.y1) / 2);
+      const str = lines.map(L => { let v = 0; for (let y = L.y0; y <= L.y1; y++) v = Math.max(v, run[y]); return v; });
+      strips.push({ cx: (xa + xb) / 2, staves: pickStaves(ys, str, w * 0.35) });
+    }
+    // chain staves of neighbouring strips (a strip may be skipped, e.g. where a big clef sits)
+    const chains = [];
+    for (let k = 0; k < NS; k++) for (const c of strips[k].staves) {
+      let best = null, bd = Infinity;
+      for (const ch of chains) {
+        const last = ch[ch.length - 1];
+        if (k - last.k > 3 || last.k === k) continue;
+        const d = Math.abs(last.lines[0] - c.lines[0]) + Math.abs(last.lines[4] - c.lines[4]);
+        if (d < Math.max(c.s, last.s) * 1.6 * (k - last.k) && Math.abs(last.s - c.s) < c.s * 0.25 && d < bd) { bd = d; best = ch; }
+      }
+      const node = { k, x: strips[k].cx, lines: c.lines, s: c.s };
+      if (best) best.push(node); else chains.push([node]);
+    }
+    const staves = [];
+    for (const ch of chains) {
+      if (ch.length < 3) continue;
+      const ss = ch.map(n => n.s).sort((p, q) => p - q), s = ss[ss.length >> 1];
+      const Y = [0, 1, 2, 3, 4].map(i => {
+        const arr = new Float32Array(W);
+        for (let x = 0; x < W; x++) {
+          let j = 0; while (j + 1 < ch.length && ch[j + 1].x < x) j++;
+          const A = ch[Math.min(j, ch.length - 2)], B = ch[Math.min(j + 1, ch.length - 1)];
+          const t = B.x === A.x ? 0 : (x - A.x) / (B.x - A.x);
+          // beyond the first/last strip keep the edge height (extrapolating a slope runs away quickly)
+          arr[x] = A.lines[i] + (B.lines[i] - A.lines[i]) * Math.max(-1.5, Math.min(2.5, t));   // short linear extension past the end strips; the snap step fixes the rest
+        }
+        return arr;
+      });
+      const mid = Y.map(a => a[W >> 1]);
+      staves.push({ Y, s, lines: mid });
+    }
+    // drop staves that overlap a stronger (longer) one
     staves.sort((p, q) => p.lines[0] - q.lines[0]);
+    const keep = [];
     for (const st of staves) {
-      // horizontal extent: columns where most of the 5 lines are dark
-      const on = (x) => st.lines.reduce((n, y) => {
-        const r = Math.round(y); let hit = 0;
-        for (let d = -2; d <= 2; d++) if (b[(r + d) * W + x]) { hit = 1; break; }
-        return n + hit;
-      }, 0) >= 3;
-      // clefs and notes interrupt the lines, so judge a 40-column window, not a strict run
+      const prev = keep[keep.length - 1];
+      if (prev && st.lines[0] < prev.lines[4] + prev.s) continue;
+      keep.push(st);
+    }
+    // snap each staff onto the lines it actually sits on, column by column (the page curls most at its edges)
+    for (const st of keep) {
+      const step = 8, half = 14, R = Math.round(0.8 * st.s), offs = [];
+      for (let x = 0; x < W; x += step) {
+        let bestD = 0, bestV = -1;
+        for (let d = -R; d <= R; d++) {
+          let v = 0;
+          for (let xx = Math.max(0, x - half); xx < Math.min(W, x + half); xx += 2)
+            for (let i = 0; i < 5; i++) { const y = Math.round(st.Y[i][xx] + d); if (y > 0 && y < H && m[y * W + xx]) v++; }
+          if (v > bestV) { bestV = v; bestD = d; }
+        }
+        offs.push(bestV >= 5 * (2 * half / 2) * 0.3 ? bestD : NaN);
+      }
+      // fill gaps with the nearest known offset, then smooth
+      let last = NaN; for (let i = 0; i < offs.length; i++) if (!isNaN(offs[i])) last = offs[i]; else offs[i] = last;
+      last = NaN; for (let i = offs.length - 1; i >= 0; i--) if (!isNaN(offs[i])) last = offs[i]; else offs[i] = last;
+      const sm = offs.map((_, i) => { const w = offs.slice(Math.max(0, i - 2), i + 3).filter(v => !isNaN(v)).sort((p, q) => p - q); return w.length ? w[w.length >> 1] : 0; });
+      for (let x = 0; x < W; x++) {
+        const f = x / step, i0 = Math.min(sm.length - 1, Math.floor(f)), i1 = Math.min(sm.length - 1, i0 + 1), t = f - Math.floor(f);
+        const d = sm[i0] * (1 - t) + sm[i1] * t;
+        for (let i = 0; i < 5; i++) st.Y[i][x] += d;
+      }
+      st.lines = st.Y.map(a => a[W >> 1]);
+    }
+    for (const st of keep) {
+      // horizontal extent: columns where most of the 5 lines are present
+      const on = (x) => {
+        let n = 0;
+        for (let i = 0; i < 5; i++) { const r = Math.round(st.Y[i][x]); for (let d = -2; d <= 2; d++) if (m[(r + d) * W + x]) { n++; break; } }
+        return n >= 3;
+      };
       const onA = new Uint8Array(W); for (let x = 1; x < W - 1; x++) onA[x] = on(x) ? 1 : 0;
       const win = 40, need = 24;
       let x0 = 0, x1 = W - 1, acc = 0;
@@ -149,8 +217,11 @@
       while (x1 - win > 0 && !(acc >= need && onA[x1])) { acc += onA[x1 - win] - onA[x1]; x1--; }
       st.x0 = x0; st.x1 = x1;
     }
-    return staves;
+    return keep;
   }
+  const yT = (st, x) => st.Y[0][Math.max(0, Math.min(st.Y[0].length - 1, Math.round(x)))];
+  const yB = (st, x) => st.Y[4][Math.max(0, Math.min(st.Y[4].length - 1, Math.round(x)))];
+  const onLine = (st, x, y, tol = 1.2) => { for (let i = 0; i < 5; i++) if (Math.abs(st.Y[i][x] - y) <= tol) return true; return false; };
 
   function colDark(b, W, x, ya, yb) {
     let n = 0, t = 0;
@@ -158,25 +229,23 @@
     return t ? n / t : 0;
   }
   function findBarlines(b, W, H, st) {
-    const top = st.lines[0], bot = st.lines[4], s = st.s;
+    const s = st.s;
     const xs = [];
     for (let x = Math.max(1, st.x0 - 3); x <= Math.min(W - 2, st.x1 + 3); x++) {
+      const top = yT(st, x), bot = yB(st, x);
       if (colDark(b, W, x, top, bot) < 0.9) continue;
       const above = colDark(b, W, x, top - 2.2 * s, top - 0.15 * s), below = colDark(b, W, x, bot + 0.15 * s, bot + 2.2 * s);
       if (above >= 0.25 || below >= 0.25) continue;
-      // a real barline is one straight stroke: the exact column is dark top to bottom
+      // a real barline is one straight stroke: the exact column (or its neighbour, the page may lean) is dark top to bottom
       let exact = 0, n = 0;
       for (let y = Math.round(top); y <= Math.round(bot); y++) { n++; if (b[y * W + x]) exact++; }
-      if (exact / n >= 0.85) xs.push(x);
+      if (exact / n >= 0.8) xs.push(x);
     }
-    // merge neighbouring columns (thick / double barlines) into one
     const groups = [];
     for (const x of xs) { const G = groups[groups.length - 1]; if (G && x - G[1] <= Math.max(3, s * 0.9)) G[1] = x; else groups.push([x, x]); }
     let bars = groups.map(([a, c]) => (a + c) / 2);
-    // the staff's left edge acts as a barline if none was drawn there
     if (!bars.length || bars[0] - st.x0 > s * 1.5) bars.unshift(st.x0);
     if (st.x1 - bars[bars.length - 1] > s * 1.5) bars.push(st.x1);
-    // drop barlines that make impossibly narrow measures
     bars = bars.filter((x, i) => i === 0 || x - bars[i - 1] > s * 2.5 || i === bars.length - 1);
     return bars;
   }
@@ -184,32 +253,49 @@
   // note columns: every drum note hangs on a stem. Find thin vertical strokes near the staff,
   // then step from the stem to where its note head sits.
   function noteColumns(b, W, H, st, xa, xb, skipLeft) {
-    const s = st.s, mid = (st.lines[0] + st.lines[4]) / 2;
-    const ya = Math.max(0, Math.round(st.lines[0] - 5 * s)), yb = Math.min(H - 1, Math.round(st.lines[4] + 5 * s));
+    const s = st.s;
     const lo = Math.max(xa + Math.round(s * 0.4), Math.round(skipLeft || 0)), hi = xb - Math.round(s * 0.4);
     const stems = [];
     for (let x = lo; x <= hi; x++) {
+      const top = yT(st, x), bot = yB(st, x), mid = (top + bot) / 2;
+      const ya = Math.max(0, Math.round(top - 5 * s)), yb = Math.min(H - 1, Math.round(bot + 5 * s));
       let y = ya;
       while (y <= yb) {
         if (!b[y * W + x]) { y++; continue; }
-        let e = y, gap = 0; const maxGap = Math.max(1, Math.round(s * 0.15));
+        let e = y, gap = 0; const maxGap = Math.max(2, Math.round(s * 0.35));
         for (let k = y + 1; k <= yb; k++) { if (b[k * W + x]) { e = k; gap = 0; } else if (++gap > maxGap) break; }
         const len = e - y + 1;
-        if (len >= 2.6 * s && len <= 8 * s) {
-          // thin: a little to each side the column is mostly empty along the middle of the run
+        if (len >= 2.4 * s && len <= 9.5 * s) {
           const w = Math.max(3, Math.round(s * 0.45));
-          let side = 0, n = 0;
-          for (let yy = y + Math.round(len * 0.3); yy <= e - Math.round(len * 0.3); yy++) {
-            n++; if (b[yy * W + x - w] || b[yy * W + x + w]) side++;
+          // thin: a stem may touch a note head on one side, but is rarely dark on both sides at once
+          let both = 0, one = 0, n = 0;
+          for (let yy = y; yy <= e; yy++) {
+            n++; const L = b[yy * W + x - w], R = b[yy * W + x + w];
+            if (L && R) both++; else if (L || R) one++;
           }
-          // ignore strokes lying entirely inside the staff (rests, clef pieces)
-          const inside = y > st.lines[0] - 0.3 * s && e < st.lines[4] + 0.3 * s;
-          if (n && side / n < 0.35 && !inside) stems.push({ x, up: (y + e) / 2 < mid, len });
+          const inside = y > top - 0.3 * s && e < bot + 0.3 * s;
+          // the side of a box (rehearsal letters like [A]) has a long flat line at both ends; a stem has a beam
+          // or nothing at one end and a small note head at the other
+          const flat = (yy) => {
+            // how far a mostly-dark flat line runs to the left or right of the stroke end (photos leave small gaps)
+            let best = 0; const span = Math.round(2.2 * s);
+            for (let dy = -3; dy <= 3; dy++) for (const dir of [-1, 1]) {
+              const r = (yy + dy) * W; let n = 0;
+              for (let k = 1; k <= span; k++) if (b[r + x + dir * k] || b[r - W + x + dir * k] || b[r + W + x + dir * k]) n++;
+              best = Math.max(best, n / span);
+            }
+            return best;
+          };
+          const outside = e < top - 0.2 * s || y > bot + 0.2 * s;   // staff lines are long and flat too, so only judge strokes off the staff
+          if (outside && flat(y) >= 0.8 && flat(e) >= 0.8) { y = e + 1; continue; }
+          // a stroke that ends well away from the staff is a stem only if it is a full stem long (tempo marks like a small quarter note are shorter)
+          const nearStaff = e >= top - 1.1 * s && y <= bot + 1.1 * s;   // its note head sits on or just next to the staff
+          if (!nearStaff && len < 3 * s) { y = e + 1; continue; }
+          if (n && both / n < 0.25 && (both + one) / n < 0.7 && !inside) stems.push({ x, up: (y + e) / 2 < mid, len });
         }
         y = e + 1;
       }
     }
-    // neighbouring columns of one stem -> one; head sits left of an up stem, right of a down stem
     const heads = [];
     for (let i = 0; i < stems.length;) {
       let j = i; while (j + 1 < stems.length && stems[j + 1].x - stems[j].x <= 2) j++;
@@ -218,31 +304,36 @@
       i = j + 1;
     }
     heads.sort((p, q) => p - q);
-    // up stem and down stem of the same beat land on nearly the same spot
     const out = [];
-    for (const x of heads) { const L = out[out.length - 1]; if (L !== undefined && x - L < 1.1 * s) out[out.length - 1] = (L + x) / 2; else out.push(x); }
+    for (const x of heads) { const L = out[out.length - 1]; if (L !== undefined && x - L < 1.4 * s) out[out.length - 1] = (L + x) / 2; else out.push(x); }
     return out;
   }
 
   // first measure of each line starts with a clef (and maybe a time signature): skip to the first gap after them
   function headerEnd(b, W, st, xa, xb) {
-    const s = st.s, top = st.lines[0], bot = st.lines[4];
+    const s = st.s;
     const ink = (x) => {
-      let n = 0;
-      for (let y = Math.round(top + 1); y < bot; y++) { const yy = Math.round(y); if (st.lines.some(l => Math.abs(l - yy) <= 1)) continue; if (b[yy * W + x]) n++; }
+      let n = 0; const top = yT(st, x), bot = yB(st, x);
+      for (let y = Math.round(top + 1); y < bot; y++) { if (onLine(st, x, y, 2.2)) continue; if (b[y * W + x]) n++; }
       return n;
     };
     let x = xa + 1, seen = false, empty = 0;
     for (; x < Math.min(xb, xa + 9 * s); x++) {
       if (ink(x) > 1) { seen = true; empty = 0; }
       else if (seen && ++empty > s * 0.8) {
-        // a second block (time signature) may follow right after
         let next = x; while (next < xa + 9 * s && ink(next) <= 1) next++;
-        if (next - x < s * 1.5 && next < xa + 9 * s) { let e = next; while (e < xa + 9 * s && ink(e) > 1) e++; if (e - next < s * 3) { x = e; empty = 0; continue; } }
+        if (next - x < s * 2.6 && next < xa + 9 * s) { let e = next; while (e < xa + 9 * s && ink(e) > 1) e++; if (e - next < s * 3) { x = e; empty = 0; continue; } }
         break;
       }
     }
     return x;
+  }
+
+  // the picture area a measure needs (staff plus stems, beams and cymbals above / below)
+  function barBox(st, x0, x1, H) {
+    let top = Infinity, bot = -Infinity;
+    for (let x = Math.round(x0); x <= Math.round(x1); x += 4) { top = Math.min(top, yT(st, x)); bot = Math.max(bot, yB(st, x)); }
+    return { top: Math.max(0, top - 4.3 * st.s), bot: Math.min(H, bot + 3.9 * st.s) };
   }
 
   function analyze(src) {
@@ -264,7 +355,7 @@
         const notes = noteColumns(b, W, H, st, Math.round(xs[i]), Math.round(xs[i + 1]), 0);
         let head = i === 0 ? headerEnd(b, W, st, xs[0], xs[1]) : null;
         if (head && notes.length && notes[0] < head + st.s) head = Math.min(head, notes[0] - st.s);
-        st.bars.push({ x0: xs[i], x1: xs[i + 1], notes, head });
+        st.bars.push({ x0: xs[i], x1: xs[i + 1], notes, head, ...barBox(st, xs[i], xs[i + 1], H) });
       }
     }
     return { W, H, k: base.k, angle, staves, canvas: c, ms: Math.round(performance.now() - t0) };
@@ -312,5 +403,5 @@
     return best || xs.map((x) => Math.max(0, Math.min(steps - 1, Math.round(((x - start) / span) * steps))));
   }
 
-  root.OMR = { analyze, gridOnsets, setGammas: (g) => { GAMMAS = g; }, _: { toGray, grayOf, binarize, hblur, lineMask, findAngle, rotate, findStaves } };
+  root.OMR = { analyze, gridOnsets, barBox, setGammas: (g) => { GAMMAS = g; }, _: { headerEnd, findBarlines, toGray, grayOf, binarize, hblur, lineMask, findAngle, rotate, findStaves } };
 })(typeof window !== 'undefined' ? window : globalThis);
